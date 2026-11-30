@@ -22,6 +22,9 @@ while :; do
   if [ "$(cat .season-new 2>/dev/null || echo 0)" != "0" ] || [ ! -f hockey-teams.json ] || [ ! -f hockey-goalies.json ] || [ ! -f hockey-special.json ] || [ ! -f hockey-teamlog.json ]; then node hockey-season-build.mjs || echo "season build failed"; fi
   node hockey-box-build.mjs || echo "box build failed"
   node refresh-hockey.mjs || echo "refresh failed"
+  # Daily Faceoff blocks some cloud runners. Two blocked refreshes in a row: end this
+  # run early and hand off to a fresh runner (new machine, new IP).
+  if [ "$(cat .dfo-status 2>/dev/null)" = "blocked" ]; then BLOCKED=$(( ${BLOCKED:-0} + 1 )); else BLOCKED=0; fi
   git add $FILES
   if ! git diff --cached --quiet; then
     git commit -q -m "hockey refresh $(date -u +'%Y-%m-%dT%H:%M:%SZ')"
@@ -36,8 +39,11 @@ while :; do
       git push -q && break || sleep 5
     done
   else echo "no changes"; fi
-  [ $(( $(date +%s) + EVERY )) -ge "$END" ] && break
-  sleep "$EVERY"
+  if [ "${BLOCKED:-0}" -ge 2 ]; then echo "Daily Faceoff blocked twice, switching runner"; break; fi
+  # Lines get posted close to puck drop: refresh every 5 min when a game starts within 100 min.
+  WAIT=$(node -e 'try{const h=require("./hockey.json");const n=Date.now();const s=Object.values(h.games).flat().map(g=>Date.parse(g.startUTC)).filter(t=>t-n>-600e3&&t-n<100*60e3);console.log(s.length?300:'"$EVERY"')}catch{console.log('"$EVERY"')}')
+  [ $(( $(date +%s) + WAIT )) -ge "$END" ] && break
+  sleep "$WAIT"
 done
 
 # hand off to the next run so coverage never depends on GitHub's cron

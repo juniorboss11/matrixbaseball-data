@@ -243,7 +243,7 @@ async function recentGameIds(team) {
   const done = (s?.games ?? []).filter((g) => ["OFF", "FINAL"].includes(g.gameState));
   const reg = done.filter((g) => g.gameType === 2).sort((a, b) => (a.gameDate < b.gameDate ? 1 : -1));
   const pre = done.filter((g) => g.gameType === 1).sort((a, b) => (a.gameDate < b.gameDate ? 1 : -1));
-  const fmt = (g, score) => ({ id: g.id, date: g.gameDate, type: g.gameType, score });
+  const fmt = (g, score) => ({ id: g.id, date: g.gameDate, type: g.gameType, score, start: g.startTimeUTC });
   // Once 2+ regular-season games exist, use the latest 3 regular-season games only.
   if (reg.length >= 2) return reg.slice(0, 3).map((g) => fmt(g));
   // Otherwise rank preseason games by how many real NHL minutes the dressed
@@ -431,7 +431,7 @@ await pool([...slateTeams], 4, async (team) => {
   dressedByTeam[team] = dressedLatest;
   rosterAdds[team] = flagged;
   const L = buildLines(team, acc, dressedLatest, wsum || 1, regCount < 1);
-  L.source = games.map((g) => ({ id: g.id, date: g.date, type: g.type === 1 ? "PRE" : "REG" }));
+  L.source = games.map((g) => ({ id: g.id, date: g.date, type: g.type === 1 ? "PRE" : "REG", start: g.start }));
   L.added = [...flagged];
   lines[team] = L;
   const sh = {};
@@ -446,33 +446,128 @@ const slugify = (x) => x.normalize("NFD").replace(/[\u0300-\u036f]/g, "").toLowe
 const normName = (x) => x.normalize("NFD").replace(/[\u0300-\u036f]/g, "").toLowerCase().replace(/[^a-z]/g, "");
 const abbrToSlug = {}, slugToAbbr = {};
 for (const t of standings.standings) { const sl = slugify(t.teamName.default); abbrToSlug[t.teamAbbrev.default] = sl; slugToAbbr[sl] = t.teamAbbrev.default; }
+let dfoBlocked = 0, dfoTried = 0;
+const DFO_UAS = [
+  "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126 Safari/537.36",
+  "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.4 Safari/605.1.15",
+];
 async function fetchDFO(url) {
-  try {
-    const r = await fetch(url, { headers: { "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126 Safari/537.36" } });
-    if (!r.ok) return null;
-    const html = await r.text();
-    const m = html.match(/<script id="__NEXT_DATA__"[^>]*>([\s\S]*?)<\/script>/);
-    return m ? JSON.parse(m[1])?.props?.pageProps ?? null : null;
-  } catch { return null; }
+  dfoTried++;
+  let blocked = false;
+  for (let i = 0; i < 2; i++) {
+    try {
+      const r = await fetch(url, { headers: { "User-Agent": DFO_UAS[i], "Accept": "text/html,application/xhtml+xml", "Accept-Language": "en-US,en;q=0.9" } });
+      const html = await r.text();
+      if (r.status === 403 || r.status === 503 || /<title>Just a moment/i.test(html)) { blocked = true; await new Promise((z) => setTimeout(z, 1500)); continue; }
+      if (!r.ok) return null;
+      const m = html.match(/<script id="__NEXT_DATA__"[^>]*>([\s\S]*?)<\/script>/);
+      return m ? JSON.parse(m[1])?.props?.pageProps ?? null : null;
+    } catch { /* retry */ }
+  }
+  if (blocked) dfoBlocked++;
+  return null;
 }
-function matchPlayer(team, name) {
-  const n = normName(name);
-  const ids = Object.entries(roster).filter(([, r]) => r.team === team);
-  let hit = ids.find(([, r]) => normName(r.name) === n);
-  if (!hit) { const last = normName(name.split(" ").slice(-1)[0]); const c = ids.filter(([, r]) => normName(r.name.split(" ").slice(-1)[0]) === last); if (c.length === 1) hit = c[0]; }
+// Name matching: exact, then first+last ignoring middle names ("Elias Nils Pettersson"),
+// then last name narrowed by position and first initial. posHint: "F" | "D" | "G" | null.
+const toks = (x) => x.normalize("NFD").replace(/[\u0300-\u036f]/g, "").toLowerCase().replace(/[^a-z\s-]/g, "").split(/[\s-]+/).filter(Boolean);
+function lev(a, b) {
+  if (Math.abs(a.length - b.length) > 2) return 9;
+  let prev = Array.from({ length: b.length + 1 }, (_, j) => j);
+  for (let i = 1; i <= a.length; i++) {
+    const cur = [i];
+    for (let j = 1; j <= b.length; j++) cur[j] = Math.min(prev[j] + 1, cur[j - 1] + 1, prev[j - 1] + (a[i - 1] === b[j - 1] ? 0 : 1));
+    prev = cur;
+  }
+  return prev[b.length];
+}
+// same first name, last name spelled a little differently (Silayev / Silaev, Lekkerimaki / Lekkerimäki)
+const nearName = (t, u) => t.length >= 2 && u.length >= 2 && u[0] === t[0] && t[t.length - 1].length >= 4 && lev(u[u.length - 1], t[t.length - 1]) <= (t[t.length - 1].length >= 7 ? 2 : 1);
+const grpOf = (pos) => (pos === "D" ? "D" : pos === "G" ? "G" : "F");
+function matchIn(cands, name, posHint) {
+  const n = normName(name), t = toks(name);
+  const byPos = (arr) => (posHint && arr.length > 1 ? arr.filter(([, r]) => grpOf(r.pos) === posHint) : arr);
+  let c = byPos(cands.filter(([, r]) => normName(r.name) === n));
+  if (c.length === 1) return c[0];
+  if (t.length >= 2) {
+    const f = t[0], l = t[t.length - 1];
+    c = byPos(cands.filter(([, r]) => { const u = toks(r.name); return u[0] === f && u[u.length - 1] === l; }));
+    if (c.length === 1) return c[0];
+  }
+  const last = t[t.length - 1];
+  c = cands.filter(([, r]) => { const u = toks(r.name); return u[u.length - 1] === last; });
+  if (c.length > 1) c = byPos(c);
+  if (c.length > 1 && t[0]) c = c.filter(([, r]) => toks(r.name)[0]?.[0] === t[0][0]);
+  if (c.length === 1) return c[0];
+  c = byPos(cands.filter(([, r]) => nearName(t, toks(r.name))));
+  return c.length === 1 ? c[0] : null;
+}
+function matchPlayer(team, name, posHint = null) {
+  const hit = matchIn(Object.entries(roster).filter(([, r]) => r.team === team), name, posHint);
   return hit ? Number(hit[0]) : null;
+}
+// Players Daily Faceoff lists but the NHL "current roster" does not have yet
+// (just off injured reserve, a call-up, a fresh trade): find them league-wide
+// and in the season name cache, confirm the team on the NHL player page, add them.
+const NAME_CACHE = readJSON("hockey-names-cache.json", {});
+const landingCache = new Map();
+async function resolvePlayer(team, name, posHint) {
+  const own = matchPlayer(team, name, posHint);
+  if (own) return own;
+  const pool0 = Object.entries(roster).filter(([, r]) => r.team !== team);
+  const seen = new Set(pool0.map(([id]) => id));
+  for (const [id, nm] of Object.entries(NAME_CACHE)) if (!seen.has(id)) pool0.push([id, { name: nm, pos: null }]);
+  const cands = [];
+  const n = normName(name), t = toks(name);
+  for (const [id, r] of pool0) {
+    const u = toks(r.name);
+    if (normName(r.name) === n || (t.length >= 2 && u[0] === t[0] && u[u.length - 1] === t[t.length - 1]) || nearName(t, u)) cands.push(Number(id));
+  }
+  for (const id of cands.slice(0, 6)) {
+    let L = landingCache.get(id);
+    if (L === undefined) { L = await fetchJSON(`${WEB}/player/${id}/landing`, 2); landingCache.set(id, L ?? null); }
+    if (!L || L.currentTeamAbbrev !== team) continue;
+    const pos = L.position === "D" ? "D" : L.position === "G" ? "G" : (L.position ?? "C");
+    if (posHint && grpOf(pos) !== posHint) continue;
+    roster[id] = { name: `${L.firstName?.default ?? ""} ${L.lastName?.default ?? ""}`.trim() || name, team, pos, shoots: L.shootsCatches ?? null, num: L.sweaterNumber ?? null };
+    if (pos === "G") goalieIds.add(id);
+    console.log("resolved", team, name, "->", id);
+    return id;
+  }
+  return null;
+}
+// When Daily Faceoff can't be reached (it sometimes blocks cloud runners), keep the
+// last Daily Faceoff lines we had, as long as the team hasn't played since they were posted.
+const PREV_HK = readJSON("hockey.json", null);
+function carryDFO(team) {
+  const P = PREV_HK?.lines?.[team];
+  if (!P?.dfo?.updatedAt) return;
+  const lastStart = lines[team]?.source?.[0]?.start;
+  if (lastStart && Date.parse(P.dfo.updatedAt) < Date.parse(lastStart) + 3 * 3600e3) return; // played since: use the real game lineup
+  const ok = (id) => roster[id]?.team === team;
+  const F = P.F.map((u) => ({ ...u, ids: u.ids.filter(ok) })).filter((u) => u.ids.length);
+  const D = P.D.map((u) => ({ ...u, ids: u.ids.filter(ok) })).filter((u) => u.ids.length);
+  if (F.length < 3 || D.length < 2) return;
+  lines[team] = { ...P, F, D, PP: (P.PP ?? []).map((u) => ({ ...u, ids: u.ids.filter(ok) })), source: lines[team]?.source ?? P.source ?? [], dfo: { ...P.dfo, carried: true } };
+  dressedByTeam[team] = new Set([...F.flatMap((u) => u.ids), ...D.flatMap((u) => u.ids)]);
+  rosterAdds[team] = new Set();
+  const posOf = {};
+  F.forEach((u) => u.ids.forEach((id, i) => (posOf[id] = ["L", "C", "R"][i] ?? "C")));
+  D.forEach((u) => u.ids.forEach((id, i) => (posOf[id] = i ? "RD" : "LD")));
+  const pt = PREV_HK?.teams?.[team]?.dfo;
+  dfoInfo[team] = { updatedAt: P.dfo.updatedAt, source: P.dfo.source, pos: posOf, injured: pt?.injured ?? [], g1: null, carried: true };
 }
 const dfoInfo = {}; // team -> {updatedAt, source, pos:{pid:'L'|'C'|'R'|'LD'|'RD'}, injured:[{name,status}]}
 const POSMAP = { lw: "L", c: "C", rw: "R", ld: "LD", rd: "RD" };
 await pool([...slateTeams], 4, async (team) => {
   const pp = await fetchDFO(`https://www.dailyfaceoff.com/teams/${abbrToSlug[team]}/line-combinations`);
   const c = pp?.combinations;
-  if (!c?.players?.length) return;
-  const grp = {}; const posOf = {}; const injured = []; let unmatched = 0;
+  if (!c?.players?.length) { carryDFO(team); return; }
+  const grp = {}; const posOf = {}; const injured = []; let unmatched = 0; const missNames = [];
   for (const x of c.players) {
     if (x.categoryIdentifier === "oi" || x.groupIdentifier === "ir") { injured.push({ name: x.name, status: x.injuryStatus ?? "out" }); continue; }
-    const pid = matchPlayer(team, x.name);
-    if (!pid) { unmatched++; continue; }
+    const ph = /^(ld|rd)$/.test(x.positionIdentifier) ? "D" : /^(lw|c|rw)$/.test(x.positionIdentifier) ? "F" : /^g/.test(x.positionIdentifier ?? "") ? "G" : null;
+    const pid = await resolvePlayer(team, x.name, ph);
+    if (!pid) { unmatched++; if (/^[fd][123]$/.test(x.groupIdentifier ?? "")) missNames.push({ g: x.groupIdentifier, name: x.name }); continue; }
     (grp[x.groupIdentifier] ??= []).push({ pid, pos: x.positionIdentifier });
     if (POSMAP[x.positionIdentifier]) posOf[pid] = POSMAP[x.positionIdentifier];
   }
@@ -480,13 +575,16 @@ await pool([...slateTeams], 4, async (team) => {
   const F = ["f1", "f2", "f3", "f4"].map((k) => ord(grp[k], ["lw", "c", "rw"])).filter((ids) => ids.length);
   const D = ["d1", "d2", "d3"].map((k) => ord(grp[k], ["ld", "rd"])).filter((ids) => ids.length);
   const PP = ["pp1", "pp2"].map((k) => (grp[k] ?? []).map((x) => x.pid)).filter((ids) => ids.length >= 4);
-  if (F.length < 3 || D.length < 2) return;
+  if (F.length < 3 || D.length < 2) { carryDFO(team); return; }
   const sh = pairShared[team] ?? {};
   const key = (ids) => [...ids].sort((a, b) => a - b).join("-");
   const old = lines[team];
+  const missOf = (g) => missNames.filter((m) => m.g === g).map((m) => m.name);
+  const withMiss = (ids, g) => { const m = missOf(g); return m.length ? { ids, esSecPerGame: sh[key(ids)] ?? 0, miss: m } : { ids, esSecPerGame: sh[key(ids)] ?? 0 }; };
+  const fKeys = ["f1", "f2", "f3", "f4"].filter((k) => grp[k]?.length), dKeys = ["d1", "d2", "d3"].filter((k) => grp[k]?.length);
   lines[team] = {
-    F: F.map((ids) => ({ ids, esSecPerGame: sh[key(ids)] ?? 0 })),
-    D: D.map((ids) => ({ ids, esSecPerGame: sh[key(ids)] ?? 0 })),
+    F: F.map((ids, i) => withMiss(ids, fKeys[i])),
+    D: D.map((ids, i) => withMiss(ids, dKeys[i])),
     PP: PP.map((ids) => ({ ids, ppSecPerGame: null })),
     source: old?.source ?? [], added: [], dfo: { updatedAt: c.updatedAt, source: c.sourceName, unmatched },
   };
@@ -495,7 +593,8 @@ await pool([...slateTeams], 4, async (team) => {
   const g1 = (grp.g ?? []).find((x) => x.pos === "g1");
   dfoInfo[team] = { updatedAt: c.updatedAt, source: c.sourceName, pos: posOf, injured, g1: g1?.pid ?? null };
 });
-console.log("DFO lines", Object.keys(dfoInfo).length, "/", slateTeams.size);
+console.log("DFO lines", Object.keys(dfoInfo).length, "/", slateTeams.size, "blocked", dfoBlocked, "/", dfoTried, "carried", Object.values(dfoInfo).filter((x) => x.carried).length);
+fs.writeFileSync(".dfo-status", dfoTried && dfoBlocked >= Math.max(3, dfoTried / 2) ? "blocked" : "ok");
 const goalieOverride = {}; // date -> team -> {id,name,status}
 for (const date of slateDates) {
   const pp = await fetchDFO(`https://www.dailyfaceoff.com/starting-goalies/${date}`);
@@ -873,7 +972,7 @@ fs.writeFileSync("hockey-picks.json", JSON.stringify(picks));
 const teamOut = {};
 for (const t of slateTeams) {
   const gd = Object.fromEntries(slateDates.map((d) => [d, likelyGoalie(t, d)]));
-  teamOut[t] = { ...teamCtx[t], blend: undefined, goalie: gd[today] ?? gd[slateDates[1]], goalieByDate: gd, dfo: dfoInfo[t] ? { updatedAt: dfoInfo[t].updatedAt, source: dfoInfo[t].source, injured: dfoInfo[t].injured } : null };
+  teamOut[t] = { ...teamCtx[t], blend: undefined, goalie: gd[today] ?? gd[slateDates[1]], goalieByDate: gd, dfo: dfoInfo[t] ? { updatedAt: dfoInfo[t].updatedAt, source: dfoInfo[t].source, injured: dfoInfo[t].injured, carried: dfoInfo[t].carried ? 1 : 0 } : null };
 }
 const out = {
   refreshedAt: new Date().toISOString(), today, dates: slateDates, seasons: { prev: PREV, cur: CUR },
