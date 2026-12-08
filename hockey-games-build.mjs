@@ -5,7 +5,7 @@
 //   games: { gid: [d, s, away, home, as, hs, end("", "OT", "SO"), awayRank, homeRank, asog, hsog, goals[]] },
 //     goal = [side(0 away/1 home), gameSec, scorer, a1, a2, str("e"|"p"|"s"|"n"), tag("L1".."L4"|"D1".."D3"|"PP1"|"PP2"|"")]
 //   names: { pid: name },
-//   bg: { pid: { c: [[gp,g,a,sog,toiSec] x tiers T/M/B], p: [...] } },    // per-player production by opponent tier
+//   bg: { pid: { c: [[gp,g,a,sog,toiSec] x tiers Elite/Top/Middle/Bottom/Basement], p: [...] } },    // per-player production by opponent tier
 //   units: { T: { key: [[sec,gf,ga,sf,sa] x tiers] } },                      // current season 5v5 F trios / D pairs by opp tier
 // }
 // Top team = top 10 by points % on the day before the game; first 15 games blend in last season's final points %.
@@ -76,7 +76,8 @@ function rankTable(table, season) {
   rows.forEach((r, i) => (out[r.t] = { ...r, rank: i + 1 }));
   return out;
 }
-const tierOf = (rank) => (rank == null ? null : rank <= 10 ? 0 : rank <= 22 ? 1 : 2);
+// 5 tiers: 0 Elite 1-4, 1 Top 5-10, 2 Middle 11-22, 3 Bottom 23-28, 4 Basement 29-32
+const tierOf = (rank) => (rank == null ? null : rank <= 4 ? 0 : rank <= 10 ? 1 : rank <= 22 ? 2 : rank <= 28 ? 3 : 4);
 const rankCache = {};
 function ranksBefore(d, s) {
   const k = dayBefore(d);
@@ -94,7 +95,8 @@ const CUR = seasonIds[seasonIds.length - 1], PREV = seasonIds[seasonIds.length -
 const games = {}, need = new Set();
 const bg = {}; // pid -> {c:[...], p:[...]}
 const units = {};
-const blank = () => [[0, 0, 0, 0, 0], [0, 0, 0, 0, 0], [0, 0, 0, 0, 0]];
+const seq = {}; // pid -> [[date,g,a,sog]] current season
+const blank = () => [0, 1, 2, 3, 4].map(() => [0, 0, 0, 0, 0]);
 for (const [gid, g] of gameList) {
   if (!g.sc || g.sc[0] == null) continue;
   const R = ranksBefore(g.d, g.s);
@@ -115,6 +117,7 @@ for (const [gid, g] of gameList) {
   const cnt = [goals.filter((x) => x[0] === 0).length, goals.filter((x) => x[0] === 1).length];
   const end = cnt[0] !== g.sc[0] || cnt[1] !== g.sc[1] ? "SO" : goals.length && goals[goals.length - 1][1] > 3600 ? "OT" : "";
   games[gid] = [g.d, g.s, g.a, g.h, g.sc[0], g.sc[1], end, ar, hr, sog[0], sog[1], goals];
+  if (g.s === CUR) for (const [pid, x] of Object.entries(P)) if (x[1] !== "G") (seq[pid] ??= []).push([g.d, x[2] ?? 0, x[3] ?? 0, x[4] ?? 0]);
   // per-player production by opponent tier
   const key = g.s === CUR ? "c" : g.s === PREV ? "p" : null;
   if (!key) continue;
@@ -137,6 +140,16 @@ for (const [gid, g] of gameList) {
 }
 for (const t of Object.keys(units)) for (const [k, v] of Object.entries(units[t])) if (v.reduce((a, x) => a + x[0], 0) < 600) delete units[t][k];
 
+// ------------------------------------------------ streaks (current season, newest first)
+// st[pid] = [ptStreak, goalStreak, ptDrought, goalDrought, l5pts, l5g, l10pts, l10g, lastDate, sog3Streak, l5gp, l10gp]
+const st = {};
+for (const [pid, xs] of Object.entries(seq)) {
+  xs.sort((a, b) => (a[0] < b[0] ? 1 : -1));
+  const run = (f) => { let n = 0; for (const x of xs) { if (!f(x)) break; n++; } return n; };
+  const l5 = xs.slice(0, 5), l10 = xs.slice(0, 10), s = (a, i) => a.reduce((t, x) => t + (i === "p" ? x[1] + x[2] : x[i]), 0);
+  st[pid] = [run((x) => x[1] + x[2] > 0), run((x) => x[1] > 0), run((x) => x[1] + x[2] === 0), run((x) => x[1] === 0), s(l5, "p"), s(l5, 1), s(l10, "p"), s(l10, 1), xs[0][0], run((x) => x[3] >= 3), l5.length, l10.length];
+}
+
 // ------------------------------------------------ names
 const nameCache = readJSON("hockey-names-cache.json", {});
 const T = readJSON("hockey-teams.json", {}), H = readJSON("hockey.json", {});
@@ -157,6 +170,6 @@ const outNames = Object.fromEntries([...need].map((id) => [id, names[id] ?? null
 const RT = rankTable(SC[todayET], CUR) ?? {};
 const teams = Object.fromEntries(Object.entries(RT).map(([t, r]) => [t, { rank: r.rank, pct: +r.pct.toFixed(3), raw: +r.raw.toFixed(3), gp: r.gp, gd: r.gd, rec: r.rec, tier: tierOf(r.rank) }]));
 
-const out = { builtAt: new Date().toISOString(), today: todayET, cur: CUR, prev: PREV, teams, games, names: outNames, bg, units };
+const out = { builtAt: new Date().toISOString(), today: todayET, cur: CUR, prev: PREV, teams, games, names: outNames, bg, units, st };
 fs.writeFileSync("hockey-games.json", JSON.stringify(out));
 console.log("hockey-games.json", (fs.statSync("hockey-games.json").size / 1024).toFixed(0), "KB", Object.keys(games).length, "games; names looked up", missing.length);
