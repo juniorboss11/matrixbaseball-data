@@ -697,6 +697,10 @@ for (const g of games) {
       S.per[Math.min(3, Math.floor(t / 1200))]++;
       if (shooter) credit(shooter, true);
       for (const a of [a1, a2]) if (a) credit(a, false);
+      // goal detail for the matchup drill-down: [t, str, pid, role, slot, a1, role, slot, a2, role, slot]
+      // role/slot are exactly what credit() counted (slot "" = no slot bucket for this goal)
+      const tag = (pid) => (pid && g.p[pid] ? [pid, posGroup(role[pid] ?? g.p[pid][1]), bucket(pid) ?? ""] : [0, "", ""]);
+      (S.gs ??= []).push([t, str, ...tag(shooter), ...tag(a1), ...tag(a2)]);
     }
   }
   // 5v5 on-ice by our slot (F lines by L-slot, D pairs by D-slot) from unit stats
@@ -717,7 +721,7 @@ for (const g of games) {
     const gl = Object.entries(g.gl ?? {}).filter(([, v]) => v[0] === sd).sort((a, b) => b[1][1] - a[1][1]).map(([id, v]) => [+id, v[1], v[2]]);
     sideRec[sd] = {
       gf: S.gf, sf: S.sf, ppg: S.ppg, en: S.en, pen: g.pen?.[sd] ?? 0,
-      slot: SLOTS.map((k) => S.slot[k]), role: ROLES.map((k) => S.role[k]), per: S.per, es: SLOTS.slice(0, 7).map((k) => es[sd][k]), top, gl,
+      slot: SLOTS.map((k) => S.slot[k]), role: ROLES.map((k) => S.role[k]), per: S.per, es: SLOTS.slice(0, 7).map((k) => es[sd][k]), top, gl, gs: S.gs ?? [],
     };
   }
   tlGames[g.id] = { d: g.d, s: g.s, a: g.a, h: g.h, sc: g.sc, ot: maxT > 3600 ? 1 : 0, sd: sideRec };
@@ -733,7 +737,7 @@ const tlGamesOut = Object.fromEntries(Object.entries(tlGames).filter(([id]) => k
 // names for every pid referenced (skaters + goalies), including players no longer on an NHL roster
 const tlNames = {};
 const tlNeed = new Set();
-for (const g of Object.values(tlGamesOut)) for (const s of g.sd) { for (const t of s.top) tlNeed.add(t[0]); for (const x of s.gl) tlNeed.add(x[0]); }
+for (const g of Object.values(tlGamesOut)) for (const s of g.sd) { for (const t of s.top) tlNeed.add(t[0]); for (const x of s.gl) tlNeed.add(x[0]); for (const x of s.gs ?? []) for (const k of [2, 5, 8]) if (x[k]) tlNeed.add(x[k]); }
 const nameCache = fs.existsSync("hockey-names-cache.json") ? JSON.parse(fs.readFileSync("hockey-names-cache.json", "utf8")) : {};
 const tlMissing = [...tlNeed].filter((id) => !roster[id] && !nameCache[id]);
 for (let i = 0; i < tlMissing.length; i += 8) await Promise.all(tlMissing.slice(i, i + 8).map(async (id) => {
