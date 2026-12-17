@@ -45,7 +45,10 @@ for (const season of SEASONS) {
     }
   });
 }
-let todo = [...meta.values()].filter((g) => !cache.games[g.id]).sort((a, b) => (a.d < b.d ? -1 : 1));
+// also retry games saved without shift charts (no ice time / line slots): the NHL sometimes posts them late
+const noShifts = (c) => c && c.shifts === 0 && (c.tries ?? 1) < 30;
+let todo = [...meta.values()].filter((g) => !cache.games[g.id] || noShifts(cache.games[g.id])).sort((a, b) => (a.d < b.d ? -1 : 1));
+console.log("retrying games without shift charts", [...meta.values()].filter((g) => noShifts(cache.games[g.id])).length);
 if (process.env.LIMIT) todo = todo.slice(0, +process.env.LIMIT);
 console.log("finished games", meta.size, "to fetch", todo.length);
 
@@ -228,8 +231,12 @@ let done = 0;
 const save = () => fs.writeFileSync(CACHE, JSON.stringify(cache));
 if (!todo.length) fs.writeFileSync(".season-new", "0");
 await pool(todo, 8, async (g) => {
+  const old = cache.games[g.id];
   const rec = await processGame(g);
-  if (rec) cache.games[g.id] = rec;
+  if (rec) {
+    if (old && !rec.shifts) { old.tries = (old.tries ?? 1) + 1; return; } // still no shift charts: keep the old record, count the try
+    cache.games[g.id] = rec;
+  }
   if (++done % 100 === 0) { console.log("processed", done); save(); }
 });
 save();
