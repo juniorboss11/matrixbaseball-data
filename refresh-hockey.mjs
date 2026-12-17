@@ -124,7 +124,10 @@ async function teamLogs(season, team) {
   });
 }
 const logsByPlayer = new Map();
-for (const season of [PREV, CUR]) {
+// The NHL stats REST API truncated these (about 5 games per player per season) and since 2026-12-17 rejects them.
+// Our season cache (play-by-play + shift charts, every game) is now the primary source; set HK_STATS_API=1 to retry the API.
+const USE_STATS_API = process.env.HK_STATS_API === "1";
+for (const season of USE_STATS_API ? [PREV, CUR] : []) {
   const all = await pool(ALL_TEAMS, 6, (t) => teamLogs(season, t));
   for (const rows of all) for (const r of rows) {
     if (!logsByPlayer.has(r.pid)) logsByPlayer.set(r.pid, []);
@@ -148,7 +151,7 @@ const nameToAbbr = {};
 for (const t of standings.standings) nameToAbbr[t.teamName.default] = t.teamAbbrev.default;
 for (const t of standings.standings) nameToAbbr[`${t.placeName?.default ?? ""} ${t.teamCommonName?.default ?? ""}`.trim()] = t.teamAbbrev.default;
 const teamLogsByTeam = {};
-for (const season of [PREV, CUR]) {
+for (const season of USE_STATS_API ? [PREV, CUR] : []) {
   for (const x of await teamGameLogs(season)) {
     const ab = nameToAbbr[x.teamName] ?? null;
     if (!ab) continue;
@@ -159,7 +162,7 @@ for (const a of Object.values(teamLogsByTeam)) a.sort((x, y) => (x.d < y.d ? 1 :
 
 // Goalie logs both seasons.
 const goalieLogs = {};
-for (const season of [PREV, CUR]) {
+for (const season of USE_STATS_API ? [PREV, CUR] : []) {
   const r = await fetchJSON(`${STATS}/goalie/summary?isAggregate=false&isGame=true&start=0&limit=-1&cayenneExp=seasonId=${season}%20and%20gameTypeId=2`);
   for (const x of r?.data ?? []) {
     (goalieLogs[x.playerId] ??= []).push({ d: x.gameDate, team: x.teamAbbrev, gs: x.gamesStarted, sa: x.shotsAgainst, sv: x.saves, ga: x.goalsAgainst, s: season });
@@ -175,7 +178,7 @@ for (const a of Object.values(goalieLogs)) a.sort((x, y) => (x.d < y.d ? 1 : -1)
   if (needP || needT || needG) {
     let C = null; try { C = JSON.parse(fs.readFileSync("hockey-season-cache.json", "utf8")); } catch {}
     const games = Object.entries(C?.games ?? {}).filter(([, g]) => g && (g.s === PREV || g.s === CUR) && g.p);
-    console.log("stats API logs missing", { needP, needT, needG }, "-> rebuilding from season cache,", games.length, "games");
+    console.log("game logs from season cache", { needP, needT, needG }, games.length, "games");
     if (needP) logsByPlayer.clear();
     if (needT) for (const k of Object.keys(teamLogsByTeam)) delete teamLogsByTeam[k];
     if (needG) for (const k of Object.keys(goalieLogs)) delete goalieLogs[k];
@@ -187,7 +190,7 @@ for (const a of Object.values(goalieLogs)) a.sort((x, y) => (x.d < y.d ? 1 : -1)
       for (const e of g.ev ?? []) if (e[4]) { goals[e[0]]++; if (e[5] === "p") for (const q of [e[1], e[6], e[7]]) if (q) ppp[q] = (ppp[q] ?? 0) + 1; }
       const sc = g.sc && g.sc[0] != null ? g.sc : goals;
       if (needP) for (const [pid, x] of Object.entries(g.p)) {
-        if (x[1] === "G" || !(x[5] > 0)) continue;
+        if (x[1] === "G" || !(x[5] > 0 || x[2] + x[3] + x[4] > 0)) continue; // no shift chart -> still keep anyone with a stat
         const sd = x[0], id = +pid;
         const r = { pid: id, gid: +gid, d: g.d, team: teamOf[sd], opp: teamOf[1 - sd], h: sd, g: x[2], a: x[3], pts: x[2] + x[3], sog: x[4],
           ppp: ppp[id] ?? 0, toi: x[5], pptoi: x[7] ?? 0, pos: x[1], s: g.s };
@@ -950,6 +953,21 @@ function edgeFlagsFactory() {
     return { role: p.role ?? null, posRank, gId: gid, gsax60: g ? g.gsax60 : null, posGreen, gGreen, heat, fx: fx.map((f) => [f[0], f[1]]) };
   };
 }
+// ---------------------------------------------------------------- 8b. data health guard
+// If player game logs came in empty or thin (e.g. an NHL feed change), every skater falls back to league average.
+// Then: do NOT snapshot picks (they lock at puck drop and feed the Postgame Lab / Edge Lookback), and keep the
+// previous hockey.json if it was healthy for the same day. The site also shows a warning banner from p.w.
+const HEALTH = (() => {
+  const ps = Object.values(players).filter((p) => p.date === today);
+  const gpOf = (p) => (p.w?.prev?.gp ?? 0) + (p.w?.cur?.gp ?? 0);
+  const withS = ps.filter((p) => gpOf(p) > 0), gps = withS.map(gpOf).sort((a, b) => a - b);
+  const median = gps.length ? gps[Math.floor(gps.length / 2)] : 0;
+  const ok = ps.length < 20 || (withS.length / ps.length >= 0.5 && median >= 15);
+  return { ok, n: ps.length, with: withS.length, median };
+})();
+console.log("data health", HEALTH);
+if (!HEALTH.ok) console.log("!!! DATA HEALTH FAILED: skipping picks snapshot/grading this run");
+if (HEALTH.ok) {
 // ---------------------------------------------------------------- 9. picks snapshot + grading
 const picks = readJSON("hockey-picks.json", { version: 1, days: {} });
 const allGames = Object.values(gamesByDate).flat();
@@ -1014,6 +1032,7 @@ await pool(toGrade, 6, async ([date, gid, gp]) => {
 });
 fs.writeFileSync("hockey-picks.json", JSON.stringify(picks));
 
+} // end HEALTH.ok (picks)
 // ---------------------------------------------------------------- 10. write hockey.json
 const teamOut = {};
 for (const t of slateTeams) {
@@ -1025,6 +1044,10 @@ const out = {
   league: { gapg: r3(lg.gapg), sapg: r1(lg.sapg), svPct: r3(lg.svPct) },
   games: gamesByDate, teams: teamOut, lines, players: Object.values(players), stacks: stacksTop,
 };
-fs.writeFileSync("hockey.json", JSON.stringify(out));
+out.health = HEALTH;
+const prevOut = readJSON("hockey.json", null);
+if (!HEALTH.ok && prevOut?.today === today && prevOut?.health?.ok !== false && (prevOut?.players ?? []).some((p) => p.w?.cur || p.w?.prev)) {
+  console.log("!!! keeping previous hockey.json (healthy, same day) instead of writing league-average numbers");
+} else fs.writeFileSync("hockey.json", JSON.stringify(out));
 console.log("wrote hockey.json", (fs.statSync("hockey.json").size / 1024).toFixed(0), "KB; players", out.players.length, "stacks", stacksTop.length,
   "; picks", (fs.statSync("hockey-picks.json").size / 1024).toFixed(0), "KB");
