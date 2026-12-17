@@ -996,6 +996,22 @@ const gradeOf = (() => {
     };
   } catch (e) { console.log("grades unavailable", e.message); return () => ({ gr: null, fm: null }); }
 })();
+// Line freshness at snapshot time (same rules as the Hockey Board banner), kept with each pick so the
+// Postgame Lab can compare picks made on fresh vs stale lines. [code, linesPostedAt]
+// codes: fresh | stale (not updated since last game) | carried (didn't load) | nodfo (guessed) | miss (unmatched) | noline | none
+function lineStatus(team, date, rows) { const r = lineStatus0(team, date, rows); const src = lines[team]?.dfo?.source ?? ""; return [...r, /^last game/i.test(src) ? "last" : /^projected/i.test(src) ? "proj" : src ? "beat" : ""]; }
+function lineStatus0(team, date, rows) {
+  const L = lines[team];
+  if (!L || !L.F?.length) return ["none", null];
+  const at = L.dfo?.updatedAt ?? null;
+  if (rows.some((p) => p.team === team && p.line == null)) return ["noline", at];
+  if ([...L.F, ...L.D].some((u) => (u.miss ?? []).length)) return ["miss", at];
+  if (!L.dfo) return ["nodfo", null];
+  if (L.dfo.carried) return ["carried", at];
+  const last = (L.source ?? []).find((s) => s.date < date);
+  if (last && Date.parse(at) < Date.parse(last.start ?? last.date + "T23:00:00Z")) return ["stale", at];
+  return ["fresh", at];
+}
 for (const g of allGames) {
   const day = (picks.days[g.date] ??= { games: {} });
   const gp = day.games[g.id];
@@ -1006,6 +1022,7 @@ for (const g of allGames) {
   day.games[g.id] = {
     away: g.away, home: g.home, startUTC: g.startUTC, snapAt: new Date().toISOString(), locked: false,
     players: rows.map((p) => [p.pid, p.name, p.team, p.pos, p.line, p.pp, p.m.p1, p.m.p2, p.m.g1, p.m.s3, { ...edgeFlags(p, g.date), ...gradeOf(p) }]),
+    ls: { [g.away]: lineStatus(g.away, g.date, rows), [g.home]: lineStatus(g.home, g.date, rows) },
     stacks: stacksTop.filter((s) => s.gid === g.id).slice(0, 8)
       .map((s) => ({ kind: s.kind, team: s.team, legs: s.legs.map((l) => [l.pid, l.need]), model: s.model })),
   };
