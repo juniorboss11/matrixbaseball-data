@@ -167,6 +167,52 @@ for (const season of [PREV, CUR]) {
 }
 for (const a of Object.values(goalieLogs)) a.sort((x, y) => (x.d < y.d ? 1 : -1));
 
+// ---------------------------------------------------------------- 3b. fallback: rebuild logs from our own season cache
+// Since 2026-12-17 the NHL stats REST API answers "Unsupported request (SEASON)" for game-level skater/team/goalie
+// queries. hockey-season-cache.json (play-by-play + shift charts for every game, both seasons) has everything needed.
+{
+  const needP = logsByPlayer.size < 100, needT = Object.keys(teamLogsByTeam).length < 20, needG = Object.keys(goalieLogs).length < 20;
+  if (needP || needT || needG) {
+    let C = null; try { C = JSON.parse(fs.readFileSync("hockey-season-cache.json", "utf8")); } catch {}
+    const games = Object.entries(C?.games ?? {}).filter(([, g]) => g && (g.s === PREV || g.s === CUR) && g.p);
+    console.log("stats API logs missing", { needP, needT, needG }, "-> rebuilding from season cache,", games.length, "games");
+    if (needP) logsByPlayer.clear();
+    if (needT) for (const k of Object.keys(teamLogsByTeam)) delete teamLogsByTeam[k];
+    if (needG) for (const k of Object.keys(goalieLogs)) delete goalieLogs[k];
+    for (const [gid, g] of games) {
+      const teamOf = [g.a, g.h];
+      const sog = [0, 0];
+      for (const x of Object.values(g.p)) if (x[1] !== "G") sog[x[0]] += x[4] ?? 0;
+      const goals = [0, 0], ppp = {};
+      for (const e of g.ev ?? []) if (e[4]) { goals[e[0]]++; if (e[5] === "p") for (const q of [e[1], e[6], e[7]]) if (q) ppp[q] = (ppp[q] ?? 0) + 1; }
+      const sc = g.sc && g.sc[0] != null ? g.sc : goals;
+      if (needP) for (const [pid, x] of Object.entries(g.p)) {
+        if (x[1] === "G" || !(x[5] > 0)) continue;
+        const sd = x[0], id = +pid;
+        const r = { pid: id, gid: +gid, d: g.d, team: teamOf[sd], opp: teamOf[1 - sd], h: sd, g: x[2], a: x[3], pts: x[2] + x[3], sog: x[4],
+          ppp: ppp[id] ?? 0, toi: x[5], pptoi: x[7] ?? 0, pos: x[1], s: g.s };
+        if (!logsByPlayer.has(id)) logsByPlayer.set(id, []);
+        logsByPlayer.get(id).push(r);
+      }
+      if (needT) for (const sd of [0, 1]) (teamLogsByTeam[teamOf[sd]] ??= []).push({
+        team: teamOf[sd], teamName: null, teamId: null, gid: +gid, d: g.d, s: g.s,
+        ga: sc[1 - sd], gf: sc[sd], sa: sog[1 - sd], sf: sog[sd], pk: null, pp: null,
+      });
+      if (needG) {
+        const gl = Object.entries(g.gl ?? {}); // [side, sa, ga] while in net
+        for (const sd of [0, 1]) {
+          const mine = gl.filter(([, v]) => v[0] === sd).sort((a, b) => b[1][1] - a[1][1]);
+          mine.forEach(([id, v], i) => (goalieLogs[id] ??= []).push({ d: g.d, team: teamOf[sd], gs: i === 0 ? 1 : 0, sa: v[1], sv: v[1] - v[2], ga: v[2], s: g.s }));
+        }
+      }
+    }
+    for (const arr of logsByPlayer.values()) arr.sort((a, b) => (a.d < b.d ? 1 : a.d > b.d ? -1 : 0));
+    for (const a of Object.values(teamLogsByTeam)) a.sort((x, y) => (x.d < y.d ? 1 : -1));
+    for (const a of Object.values(goalieLogs)) a.sort((x, y) => (x.d < y.d ? 1 : -1));
+    console.log("rebuilt: players", logsByPlayer.size, "teams", Object.keys(teamLogsByTeam).length, "goalies", Object.keys(goalieLogs).length);
+  }
+}
+
 // ---------------------------------------------------------------- 4. decay blend
 const HALF_LIFE = 25; // games
 const decayW = (i) => Math.pow(0.5, i / HALF_LIFE);
