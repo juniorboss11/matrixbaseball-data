@@ -47,13 +47,13 @@ for (const season of SEASONS) {
 }
 // also retry games saved without shift charts (no ice time / line slots): the NHL sometimes posts them late
 const noShifts = (c) => c && c.shifts === 0 && (c.tries ?? 1) < 30;
-// re-check against the official box score: every current-season game once (bx), and recent games again
+// re-check against the official box score: every game once (bx; current season first), and recent games again
 // every 3 h for 4 days, since the NHL keeps correcting assists / shots after the game. Capped per run.
 const CUR = SEASONS[SEASONS.length - 1];
 const recentCut = new Date(Date.now() - 4 * 864e5).toISOString().slice(0, 10);
-const needsBox = (g, c) => c && g.s === CUR && (!c.bx || (g.d >= recentCut && Date.now() - (c.at ?? 0) > 3 * 36e5));
+const needsBox = (g, c) => c && (!c.bx || (g.s === CUR && g.d >= recentCut && Date.now() - (c.at ?? 0) > 3 * 36e5));
 const boxTodo = [...meta.values()].filter((g) => needsBox(g, cache.games[g.id]) && !noShifts(cache.games[g.id]))
-  .sort((a, b) => (a.d < b.d ? 1 : -1)).slice(0, +(process.env.BOX_CAP ?? 60));
+  .sort((a, b) => (a.s !== b.s ? (a.s === CUR ? -1 : 1) : a.d < b.d ? 1 : -1)).slice(0, +(process.env.BOX_CAP ?? 60));
 let todo = [...meta.values()].filter((g) => !cache.games[g.id] || noShifts(cache.games[g.id])).sort((a, b) => (a.d < b.d ? -1 : 1));
 console.log("box re-checks this run", boxTodo.length);
 todo = [...todo, ...boxTodo];
