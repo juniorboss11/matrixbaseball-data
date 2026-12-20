@@ -47,7 +47,16 @@ for (const season of SEASONS) {
 }
 // also retry games saved without shift charts (no ice time / line slots): the NHL sometimes posts them late
 const noShifts = (c) => c && c.shifts === 0 && (c.tries ?? 1) < 30;
+// re-check against the official box score: every current-season game once (bx), and recent games again
+// every 3 h for 4 days, since the NHL keeps correcting assists / shots after the game. Capped per run.
+const CUR = SEASONS[SEASONS.length - 1];
+const recentCut = new Date(Date.now() - 4 * 864e5).toISOString().slice(0, 10);
+const needsBox = (g, c) => c && g.s === CUR && (!c.bx || (g.d >= recentCut && Date.now() - (c.at ?? 0) > 3 * 36e5));
+const boxTodo = [...meta.values()].filter((g) => needsBox(g, cache.games[g.id]) && !noShifts(cache.games[g.id]))
+  .sort((a, b) => (a.d < b.d ? 1 : -1)).slice(0, +(process.env.BOX_CAP ?? 60));
 let todo = [...meta.values()].filter((g) => !cache.games[g.id] || noShifts(cache.games[g.id])).sort((a, b) => (a.d < b.d ? -1 : 1));
+console.log("box re-checks this run", boxTodo.length);
+todo = [...todo, ...boxTodo];
 console.log("retrying games without shift charts", [...meta.values()].filter((g) => noShifts(cache.games[g.id])).length);
 if (process.env.LIMIT) todo = todo.slice(0, +process.env.LIMIT);
 console.log("finished games", meta.size, "to fetch", todo.length);
@@ -63,9 +72,10 @@ function greedyUnits(entries, need, max, okFn) {
 }
 
 async function processGame(g) {
-  const [pbp, sh] = await Promise.all([
+  const [pbp, sh, box] = await Promise.all([
     fetchJSON(`${WEB}/gamecenter/${g.id}/play-by-play`),
     fetchJSON(`${STATS}/shiftcharts?cayenneExp=gameId=${g.id}`),
+    fetchJSON(`${WEB}/gamecenter/${g.id}/boxscore`),
   ]);
   if (!pbp?.plays || !pbp.rosterSpots) return null;
   const A = pbp.awayTeam.abbrev, H = pbp.homeTeam.abbrev, hId = pbp.homeTeam.id;
@@ -219,9 +229,28 @@ async function processGame(g) {
   const u = Object.entries(unitStats).filter(([, v]) => v[0] >= 60)
     .map(([k, v]) => { const [sd, key] = k.split("|"); return [+sd, key, ...v]; });
   const m = Object.entries(mu).filter(([, v]) => v[0] >= 30).map(([k, v]) => [...k.split("|"), ...v]);
+  // Official box score is the final word on goals, assists, shots and ice time: the NHL corrects scoring
+  // (e.g. a late second assist) after the game, and shift charts can be partial when we first save a game.
+  // Even-strength / PP / PK seconds keep their shift-chart split, scaled to the official ice time.
+  let bx = 0;
+  const mmssBox = (t) => { const [m, x] = String(t ?? "0:0").split(":").map(Number); return (m || 0) * 60 + (x || 0); };
+  if (box?.playerByGameStats && ["OFF", "FINAL"].includes(box.gameState)) {
+    for (const sd of ["awayTeam", "homeTeam"]) for (const grp of ["forwards", "defense"]) for (const b of box.playerByGameStats[sd]?.[grp] ?? []) {
+      const x = ens(b.playerId);
+      x.g = b.goals ?? x.g; x.a = b.assists ?? x.a; x.sog = b.sog ?? x.sog;
+      const t = mmssBox(b.toi);
+      if (t > 0) {
+        const split = x.es + x.pp + x.pk;
+        if (split > 0 && Math.abs(split - t) > 20) { const k = t / split; x.es = Math.round(x.es * k); x.pp = Math.round(x.pp * k); x.pk = Math.round(x.pk * k); }
+        x.toi = t;
+      }
+    }
+    bx = 1;
+  }
   const p = {};
   for (const [pid, x] of Object.entries(P)) p[pid] = [x.s, x.pos, x.g, x.a, x.sog, x.toi, x.es, x.pp, x.slot, x.pu, x.fo, x.pk];
   return {
+    bx, at: Date.now(),
     d: g.d, s: g.s, a: A, h: H, p, ev, u, m, gl, pen, sc: [pbp.awayTeam.score ?? null, pbp.homeTeam.score ?? null],
     shifts: rows.length ? 1 : 0,
   };
@@ -234,8 +263,28 @@ await pool(todo, 8, async (g) => {
   const old = cache.games[g.id];
   const rec = await processGame(g);
   if (rec) {
-    if (old && !rec.shifts) { old.tries = (old.tries ?? 1) + 1; return; } // still no shift charts: keep the old record, count the try
+    if (old && !rec.shifts) {
+      old.tries = (old.tries ?? 1) + 1; // still no shift charts: keep the old record, count the try
+      if (rec.bx) {
+        // box / play-by-play corrections still apply; keep the old shift-chart slots, units and ES/PP/PK split
+        const before = JSON.stringify([old.p, old.ev]);
+        if (old.shifts === 0) old.p = rec.p;
+        else for (const [pid, r] of Object.entries(rec.p)) {
+          const o = old.p[pid];
+          if (!o) { old.p[pid] = r; continue; }
+          o[2] = r[2]; o[3] = r[3]; o[4] = r[4];
+          const t = r[5], split = o[6] + o[7] + o[11];
+          if (t > 0 && split > 0 && Math.abs(split - t) > 20) { const k = t / split; o[6] = Math.round(o[6] * k); o[7] = Math.round(o[7] * k); o[11] = Math.round(o[11] * k); }
+          if (t > 0) o[5] = t;
+        }
+        old.ev = rec.ev; old.bx = 1; old.at = rec.at;
+        if (JSON.stringify([old.p, old.ev]) !== before) done++;
+      }
+      return;
+    }
+    const same = old && JSON.stringify(old.p) === JSON.stringify(rec.p) && JSON.stringify(old.ev) === JSON.stringify(rec.ev);
     cache.games[g.id] = rec;
+    if (same) return; // re-check found nothing new: don't trigger a season rebuild
   }
   if (++done % 100 === 0) { console.log("processed", done); save(); }
 });
