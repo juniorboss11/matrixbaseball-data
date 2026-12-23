@@ -8,7 +8,7 @@ END=$(( $(date +%s) + ${LOOP_MIN:-330} * 60 ))
 EVERY=${EVERY_SEC:-900}
 git config user.name "github-actions[bot]"
 git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-FILES="hockey.json hockey-picks.json hockey-edge-cache.json hockey-season-cache.json hockey-teams.json hockey-shots.json hockey-backtest.json hockey-matchups.json hockey-h2h.json hockey-goalies.json hockey-special.json hockey-teamlog.json hockey-box.json hockey-names-cache.json hockey-games.json hockey-standings-cache.json hockey-linecheck.json"
+FILES="hockey.json hockey-picks.json hockey-edge-cache.json hockey-season-cache.json hockey-teams.json hockey-shots.json hockey-backtest.json hockey-matchups.json hockey-h2h.json hockey-goalies.json hockey-special.json hockey-teamlog.json hockey-box.json hockey-names-cache.json hockey-games.json hockey-standings-cache.json hockey-linecheck.json hockey-splits.json"
 while :; do
   H=$(date -u +%H)
   if [ "$H" -ge 7 ] && [ "$H" -lt 14 ]; then
@@ -24,6 +24,7 @@ while :; do
   if [ "$(cat .season-new 2>/dev/null || echo 0)" != "0" ] || [ ! -f hockey-games.json ]; then node hockey-games-build.mjs || echo "games build failed"; fi
   node refresh-hockey.mjs || echo "refresh failed"
   node hockey-linecheck-build.mjs || echo "linecheck build failed"
+  node hockey-splits-build.mjs || echo "splits build failed"
   # Daily Faceoff blocks some cloud runners. Two blocked refreshes in a row: end this
   # run early and hand off to a fresh runner (new machine, new IP).
   if [ "$(cat .dfo-status 2>/dev/null)" = "blocked" ]; then BLOCKED=$(( ${BLOCKED:-0} + 1 )); else BLOCKED=0; fi
