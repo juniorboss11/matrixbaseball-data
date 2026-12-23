@@ -716,6 +716,8 @@ const backtest = readJSON("hockey-backtest.json", null);
 const LIVE = seasonTeams?.live ?? null;
 const MULT = backtest?.mult ?? null, PLATT = backtest?.platt ?? null, STACK_LIFT = backtest?.stackLift ?? {};
 const logit = (p) => Math.log(p / (1 - p)), sigm = (z) => 1 / (1 + Math.exp(-z));
+const LAMCAL = backtest?.lamCal ?? null;
+const lamFix = (t, v) => (LAMCAL?.[t] ? Math.exp(LAMCAL[t][0] + LAMCAL[t][1] * Math.log(Math.max(0.005, v))) : v); // same accuracy correction for expected totals
 const platt = (m, p) => (PLATT?.[m] ? sigm(PLATT[m][0] + PLATT[m][1] * logit(clamp(p, 0.002, 0.998))) : p);
 
 // ---------------------------------------------------------------- 6. NHL Edge (cached)
@@ -818,7 +820,7 @@ function playerModel(base, lineInfo, matesLam) {
   if (fx.mates != null && fx.mates > 0.7) why.push("Elite linemates");
   if (fx.hotR != null && fx.hotR < 0.6) why.push("Slump: due (backtest)");
   return {
-    lam: { pts: r3(lamT.pts), g: r3(lamT.g), sog: r3(lamT.sog) }, base: { pts: r3(lam.pts), g: r3(lam.g), sog: r3(lam.sog) },
+    lam: { pts: r3(lamFix("pts", lamT.pts)), g: r3(lamFix("g", lamT.g)), sog: r3(lamFix("sog", lamT.sog)) }, lamT: { pts: r3(lamT.pts), g: r3(lamT.g), sog: r3(lamT.sog) }, base: { pts: r3(lam.pts), g: r3(lam.g), sog: r3(lam.sog) },
     p1: r3(p1), p2: r3(p2), g1: r3(g1), s3: r3(s3), mult: { pts: r3(mP), g: r3(mG), sog: r3(mS) },
     factors: { oppGA: r3(ctx.oppGA), oppSA: r3(ctx.oppSA), oppSV: r3(ctx.oppSV), home: ctx.home ? 1.03 : 0.97, toi: r3(base.b.toiF) },
     fx: fxOut, goalie: og ? { id: og.id, name: og.name, sv: og.svPct, status: og.status } : null,
@@ -894,7 +896,7 @@ for (const [date, games] of Object.entries(gamesByDate)) {
           .sort((a, b) => (a.d < b.d ? 1 : -1));
         const variants = [ids.map(() => 1)];
         // Star 2+ variant for pairs when one member has a strong 2+ profile.
-        if (ids.length === 2) P.forEach((x, i) => { if (x.m.p2 >= 0.3) variants.push(ids.map((_, j) => (j === i ? 2 : 1))); });
+        if (ids.length === 2) P.forEach((x, i) => { if (x.m.p2 >= 0.25) variants.push(ids.map((_, j) => (j === i ? 2 : 1))); });
         for (const legs of variants) {
           const hit = (c) => c.rs.every((r, i) => r.pts >= legs[i]);
           const indivEmp = (i) => { const n = common.length || 1; return common.filter((c) => c.rs[i].pts >= legs[i]).length / n; };

@@ -254,12 +254,18 @@ function goalieSv(gid) {
 }
 
 const EVAL_FROM = "2025-11-01", SPLIT = "2026-02-01";
+const POSTED = {}; // "date:pid" -> [line, pp] from the locked pre-game board
+try {
+  const pk = JSON.parse(fs.readFileSync("hockey-picks.json", "utf8"));
+  for (const [d, day] of Object.entries(pk.days)) for (const g of Object.values(day.games)) for (const p of g.players) POSTED[d + ":" + p[0]] = [p[4], p[5]];
+} catch (e) { console.log("no posted lines for replay", e.message); }
 const bt = []; // rows
 const stackRows = [];
 const byDate = {};
 for (const g of games) (byDate[g.d] ??= []).push(g);
 for (const d of Object.keys(byDate).sort()) {
-  const blends = Object.fromEntries(TEAMS.map((t) => [t, teamBlend(t)]));
+  const isCurDay = d >= CUR_START; // replay this season with the same season weighting the live board uses
+  const blends = Object.fromEntries(TEAMS.map((t) => [t, teamBlend(t, isCurDay)]));
   const lg = leagueOf(blends);
   const evalOn = d >= EVAL_FROM;
   for (const g of byDate[d]) {
@@ -275,7 +281,9 @@ for (const d of Object.keys(byDate).sort()) {
       const pid = +pidS, sd = x[0], team = teams[sd], opp = teams[1 - sd];
       const H = (hist[pid] ?? []).slice(-120).reverse();
       const isD = x[1] === "D";
-      const b = baseLambdas(H, isD);
+      const b = baseLambdas(H, isD, isCurDay ? { isCur: (r) => r.d >= CUR_START, K: 5 } : {});
+      const po = isCurDay ? POSTED[d + ":" + pid] : null; // the line / PP unit the board had before puck drop
+      const slot = po ? (po[0] ? (isD ? "D" : "L") + po[0] : "") : x[8], pu = po ? po[1] ?? 0 : x[9];
       const o = blends[opp] ?? lg;
       const gs = starter[1 - sd] ? goalieSv(starter[1 - sd][0]) : null;
       const svOpp = gs ? 0.6 * gs.sv + 0.4 * o.svPct : o.svPct;
@@ -284,18 +292,18 @@ for (const d of Object.keys(byDate).sort()) {
       const role = posGroup(g.role[pid] ?? x[1]);
       const own = blends[team] ?? lg;
       const fx = {
-        slot: x[8], pu: x[9], oppGA: ctx.oppGA, oppPos: o.posA && lg.posA[role] ? o.posA[role] / lg.posA[role] : null,
+        slot, pu, oppGA: ctx.oppGA, oppPos: o.posA && lg.posA[role] ? o.posA[role] / lg.posA[role] : null,
         ppEnv: o.ppgA / Math.max(0.05, lg.ppgA), goalie: ctx.oppSV,
         b2b: lastPlayed[team] === addDays(d, -1), oppB2b: lastPlayed[opp] === addDays(d, -1), home: sd === 1,
         toiR: b.toiR, sogR: b.sogR, hotR: b.hotR, mates: null,
         pace: (own.gfpg + o.gapg) / (2 * lg.gapg),
       };
-      lamBy[pid] = { lam, x, fx, sd, role, n: b.n };
+      lamBy[pid] = { lam, x, slot, fx, sd, role, n: b.n };
     }
     // linemate quality
     for (const [pid, r] of Object.entries(lamBy)) {
-      const slot = r.x[8]; if (!slot) continue;
-      const mates = Object.entries(lamBy).filter(([q, o]) => q !== pid && o.sd === r.sd && o.x[8] === slot).map(([, o]) => o.lam.pts);
+      const slot = r.slot; if (!slot) continue;
+      const mates = Object.entries(lamBy).filter(([q, o]) => q !== pid && o.sd === r.sd && o.slot === slot).map(([, o]) => o.lam.pts);
       if (mates.length) r.fx.mates = mates.reduce((a, b) => a + b, 0) / mates.length;
     }
     for (const [pid, r] of Object.entries(lamBy)) {
@@ -367,24 +375,39 @@ function fit(rows) {
 }
 const rawTuned = (r, mult) => probs({ pts: r.lam.pts * multFor(mult, "pts", r.bk), g: r.lam.g * multFor(mult, "g", r.bk), sog: r.lam.sog * multFor(mult, "sog", r.bk) });
 const logit = (p) => Math.log(p / (1 - p)), sigm = (z) => 1 / (1 + Math.exp(-z));
-// Platt scaling per market: y ~ sigmoid(a + b*logit(p))
-function platt(rows, mult) {
+// Accuracy correction. y ~ sigmoid(a + b*logit(p)) per market, and y ~ Poisson(exp(a + b*ln(lam))) for expected totals.
+// `prior` is an earlier correction to start from; `ridge` keeps the fit near it while there are few games.
+function newton(X, Y, link, ridge) {
+  let a = 0, b = 1;
+  for (let it = 0; it < 25; it++) {
+    let ga = ridge * a, gb = ridge * (b - 1), haa = ridge, hab = 0, hbb = ridge;
+    for (let i = 0; i < X.length; i++) { const [p, w] = link(a + b * X[i]), e = p - Y[i]; ga += e; gb += e * X[i]; haa += w; hab += w * X[i]; hbb += w * X[i] * X[i]; }
+    const det = haa * hbb - hab * hab; if (!det) break;
+    a -= (hbb * ga - hab * gb) / det; b -= (haa * gb - hab * ga) / det;
+  }
+  return [a, b];
+}
+const compose = ([a, b], pr) => (pr ? [r3(a + b * pr[0]), r3(b * pr[1])] : [r3(a), r3(b)]);
+function platt(rows, mult, prior = null, ridge = 0) {
   const out = {};
   for (const [m, hit] of Object.entries({ p1: (y) => y.pts >= 1, p2: (y) => y.pts >= 2, g1: (y) => y.g >= 1, s3: (y) => y.sog >= 3 })) {
-    const X = rows.map((r) => logit(clamp(rawTuned(r, mult)[m], 0.002, 0.998))), Y = rows.map((r) => (hit(r.y) ? 1 : 0));
-    let a = 0, b = 1;
-    for (let it = 0; it < 25; it++) {
-      let ga = 0, gb = 0, haa = 0, hab = 0, hbb = 0;
-      for (let i = 0; i < X.length; i++) { const p = sigm(a + b * X[i]), e = p - Y[i], w = p * (1 - p); ga += e; gb += e * X[i]; haa += w; hab += w * X[i]; hbb += w * X[i] * X[i]; }
-      const det = haa * hbb - hab * hab; if (!det) break;
-      a -= (hbb * ga - hab * gb) / det; b -= (haa * gb - hab * ga) / det;
-    }
-    out[m] = [r3(a), r3(b)];
+    const pr = prior?.[m];
+    const X = rows.map((r) => { const z = logit(clamp(rawTuned(r, mult)[m], 0.002, 0.998)); return pr ? pr[0] + pr[1] * z : z; });
+    out[m] = compose(newton(X, rows.map((r) => (hit(r.y) ? 1 : 0)), (z) => { const p = sigm(z); return [p, p * (1 - p)]; }, ridge), pr);
+  }
+  return out;
+}
+function lamCal(rows, mult, prior = null, ridge = 0) {
+  const out = {};
+  for (const t of TARGETS) {
+    const pr = prior?.[t];
+    const X = rows.map((r) => { const z = Math.log(Math.max(0.005, r.lam[t] * multFor(mult, t, r.bk))); return pr ? pr[0] + pr[1] * z : z; });
+    out[t] = compose(newton(X, rows.map((r) => r.y[t]), (z) => { const p = Math.exp(z); return [p, p]; }, ridge), pr);
   }
   return out;
 }
 const applyPlatt = (p, cal) => Object.fromEntries(Object.entries(p).map(([m, v]) => [m, cal?.[m] ? sigm(cal[m][0] + cal[m][1] * logit(clamp(v, 0.002, 0.998))) : v]));
-let CAL_T = null;
+let CAL_T = null, CAL_PREV = null;
 const tuned = (r, mult, cal = CAL_T) => applyPlatt(rawTuned(r, mult), cal);
 const base = (r) => probs(r.lam);
 const MK = { p1: (y) => y.pts >= 1, p2: (y) => y.pts >= 2, g1: (y) => y.g >= 1, s3: (y) => y.sog >= 3 };
@@ -402,10 +425,32 @@ const multTrain = fit(train);
 const calTrain = platt(train, multTrain);
 const holdout = { trainN: train.length, testN: test.length, split: SPLIT, base: score(test, base), tuned: score(test, (r) => tuned(r, multTrain, calTrain)) };
 const mult = fit(bt);
-CAL_T = platt(bt, mult);
-console.log("platt", JSON.stringify(CAL_T));
+// Last season sets the starting correction; this season's nights (replayed with the live season weighting) then adjust it.
+const curRows = bt.filter((r) => r.d >= CUR_START), prevRows = bt.filter((r) => r.d < CUR_START);
+CAL_PREV = platt(prevRows, mult);
+CAL_T = platt(curRows, mult, CAL_PREV, 20);
+const LAM_T = lamCal(curRows, mult, lamCal(prevRows, mult), 20);
+console.log("platt last season", JSON.stringify(CAL_PREV), "now", JSON.stringify(CAL_T), "lam", JSON.stringify(LAM_T), "n", curRows.length);
+// Honest check: each night of this season corrected only from earlier nights, factors learned on last season only.
+const calCheck = (() => {
+  const days = [...new Set(curRows.map((r) => r.d))].sort(), mPrev = fit(prevRows), cPrev = platt(prevRows, mPrev);
+  const acc = {}; for (const m of Object.keys(MK)) acc[m] = { n: 0, before: 0, after: 0, hit: 0 };
+  let cal = cPrev;
+  days.forEach((d, i) => {
+    if (i < 21) return;
+    if (i % 7 === 0) cal = platt(curRows.filter((r) => r.d < d), mPrev, cPrev, 20);
+    const rows = curRows.filter((r) => r.d === d);
+    for (const m of Object.keys(MK)) {
+      const t = rows.map((r) => ({ r, a: tuned(r, mPrev, cal)[m], b: tuned(r, mPrev, cPrev)[m] })).sort((x, y) => y.b - x.b).slice(0, 10);
+      for (const x of t) { const o = acc[m]; o.n++; o.after += x.a; o.before += x.b; if (MK[m](x.r.y)) o.hit++; }
+    }
+  });
+  for (const o of Object.values(acc)) if (o.n) { o.before = r3(o.before / o.n); o.after = r3(o.after / o.n); o.hit = r3(o.hit / o.n); }
+  return { from: days[21] ?? null, to: days[days.length - 1] ?? null, top10: acc };
+})();
+console.log("calCheck", JSON.stringify(calCheck));
 console.log("holdout", JSON.stringify(holdout));
-for (const r of bt) { r.pb = base(r); r.pt = tuned(r, mult); }
+for (const r of bt) { r.pb = base(r); r.pt = tuned(r, mult, r.d >= CUR_START ? CAL_T : CAL_PREV); }
 
 // ---------------------------------------------------------------- reports
 function calib(pf, m, edges) {
@@ -772,6 +817,6 @@ fs.writeFileSync("hockey-teams.json", JSON.stringify({
 fs.writeFileSync("hockey-shots.json", JSON.stringify({ grid: { x0: X0, size: CS, nx: NX, ny: NY }, teams: shotTeams, players: shotPlayers }));
 fs.writeFileSync("hockey-backtest.json", JSON.stringify({
   builtAt: new Date().toISOString(), season: PREV, evalFrom: EVAL_FROM, rows: bt.length, nights: Object.keys(nights).length,
-  holdout, calibration, top, lab, stackLift, mult, platt: CAL_T, factors: factorMeta(),
+  holdout, calibration, top, lab, stackLift, mult, platt: CAL_T, lamCal: LAM_T, calCheck, calFrom: "2026-12-23", factors: factorMeta(),
 }));
 for (const f of ["hockey-teams.json", "hockey-shots.json", "hockey-backtest.json"]) console.log(f, (fs.statSync(f).size / 1024).toFixed(0), "KB");
