@@ -67,19 +67,25 @@ const poisGE = (lam, k) => { // P(X >= k)
 
 // ---------------------------------------------------------------- 1. schedule
 const today = etDate();
-const slateDates = [today, addDays(today, 1)];
-const sched = await fetchJSON(`${WEB}/schedule/${today}`);
-const gamesByDate = {};
-for (const day of sched?.gameWeek ?? []) {
-  if (!slateDates.includes(day.date)) continue;
-  gamesByDate[day.date] = (day.games ?? [])
+// Slate = tonight + the next day that has games. No games tonight (holiday / all-star break): jump ahead to the
+// next two game days, so there is always something to preview.
+const weekOf = async (d) => {
+  const r = await fetchJSON(`${WEB}/schedule/${d}`);
+  return { next: r?.nextStartDate, days: (r?.gameWeek ?? []).map((day) => [day.date, (day.games ?? [])
     .filter((g) => g.gameType === 2 || g.gameType === 3)
     .map((g) => ({
       id: g.id, date: day.date, startUTC: g.startTimeUTC, state: g.gameState,
       away: g.awayTeam.abbrev, home: g.homeTeam.abbrev,
       awayScore: g.awayTeam.score ?? null, homeScore: g.homeTeam.score ?? null,
-    }));
-}
+    }))]).filter(([dt, gs]) => dt >= today && gs.length) };
+};
+const wk = await weekOf(today);
+if (wk.days.length < 2 && wk.next) wk.days.push(...(await weekOf(wk.next)).days);
+const slateDates = [...new Set(wk.days.map(([dt]) => dt))].sort().slice(0, 2);
+if (!slateDates.length) slateDates.push(today);
+if (slateDates.length < 2) slateDates.push(addDays(slateDates[0], 1));
+const gamesByDate = {};
+for (const [dt, gs] of wk.days) if (slateDates.includes(dt)) gamesByDate[dt] = gs;
 for (const d of slateDates) gamesByDate[d] ??= [];
 const slateTeams = new Set(Object.values(gamesByDate).flat().flatMap((g) => [g.away, g.home]));
 console.log("slate", Object.fromEntries(Object.entries(gamesByDate).map(([d, g]) => [d, g.length])));
@@ -958,7 +964,7 @@ function edgeFlagsFactory() {
 // Then: do NOT snapshot picks (they lock at puck drop and feed the Postgame Lab / Edge Lookback), and keep the
 // previous hockey.json if it was healthy for the same day. The site also shows a warning banner from p.w.
 const HEALTH = (() => {
-  const ps = Object.values(players).filter((p) => p.date === today);
+  const ps = Object.values(players).filter((p) => p.date === slateDates[0]);
   const gpOf = (p) => (p.w?.prev?.gp ?? 0) + (p.w?.cur?.gp ?? 0);
   const withS = ps.filter((p) => gpOf(p) > 0), gps = withS.map(gpOf).sort((a, b) => a - b);
   const median = gps.length ? gps[Math.floor(gps.length / 2)] : 0;
@@ -979,7 +985,7 @@ const gradeOf = (() => {
     const T = seasonTeams, G = readJSON("hockey-goalies.json", null), ST = readJSON("hockey-special.json", null), M = readJSON("hockey-matchups.json", null);
     if (!T) return () => ({ gr: null, fm: null });
     const teamsG = {};
-    for (const t of slateTeams) { const gd = Object.fromEntries(slateDates.map((d) => [d, likelyGoalie(t, d)])); teamsG[t] = { goalieByDate: gd, goalie: gd[today] ?? null }; }
+    for (const t of slateTeams) { const gd = Object.fromEntries(slateDates.map((d) => [d, likelyGoalie(t, d)])); teamsG[t] = { goalieByDate: gd, goalie: gd[slateDates[0]] ?? null }; }
     const data = { teams: teamsG, lines, players: Object.values(players) };
     const ctx = buildGradeCtx(T, G, ST, M), ctxT = { ...ctx, teamOnly: true };
     const TL = readJSON("hockey-teamlog.json", null);
@@ -1054,7 +1060,7 @@ fs.writeFileSync("hockey-picks.json", JSON.stringify(picks));
 const teamOut = {};
 for (const t of slateTeams) {
   const gd = Object.fromEntries(slateDates.map((d) => [d, likelyGoalie(t, d)]));
-  teamOut[t] = { ...teamCtx[t], blend: undefined, goalie: gd[today] ?? gd[slateDates[1]], goalieByDate: gd, dfo: dfoInfo[t] ? { updatedAt: dfoInfo[t].updatedAt, source: dfoInfo[t].source, injured: dfoInfo[t].injured, carried: dfoInfo[t].carried ? 1 : 0 } : null };
+  teamOut[t] = { ...teamCtx[t], blend: undefined, goalie: gd[slateDates[0]] ?? gd[slateDates[1]], goalieByDate: gd, dfo: dfoInfo[t] ? { updatedAt: dfoInfo[t].updatedAt, source: dfoInfo[t].source, injured: dfoInfo[t].injured, carried: dfoInfo[t].carried ? 1 : 0 } : null };
 }
 const out = {
   refreshedAt: new Date().toISOString(), today, dates: slateDates, seasons: { prev: PREV, cur: CUR },
@@ -1062,6 +1068,7 @@ const out = {
   games: gamesByDate, teams: teamOut, lines, players: Object.values(players), stacks: stacksTop,
 };
 out.health = HEALTH;
+out.last = readJSON("hockey-last.json", null)?.last ?? null; // last night's frozen board (hockey-last-build.mjs)
 const prevOut = readJSON("hockey.json", null);
 if (!HEALTH.ok && prevOut?.today === today && prevOut?.health?.ok !== false && (prevOut?.players ?? []).some((p) => p.w?.cur || p.w?.prev)) {
   console.log("!!! keeping previous hockey.json (healthy, same day) instead of writing league-average numbers");

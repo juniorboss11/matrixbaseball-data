@@ -8,7 +8,7 @@ END=$(( $(date +%s) + ${LOOP_MIN:-330} * 60 ))
 EVERY=${EVERY_SEC:-900}
 git config user.name "github-actions[bot]"
 git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-FILES="hockey.json hockey-picks.json hockey-edge-cache.json hockey-season-cache.json hockey-teams.json hockey-shots.json hockey-backtest.json hockey-matchups.json hockey-h2h.json hockey-goalies.json hockey-special.json hockey-teamlog.json hockey-box.json hockey-names-cache.json hockey-games.json hockey-standings-cache.json hockey-linecheck.json hockey-splits.json"
+FILES="hockey.json hockey-picks.json hockey-edge-cache.json hockey-season-cache.json hockey-teams.json hockey-shots.json hockey-backtest.json hockey-matchups.json hockey-h2h.json hockey-goalies.json hockey-special.json hockey-teamlog.json hockey-box.json hockey-names-cache.json hockey-games.json hockey-standings-cache.json hockey-linecheck.json hockey-splits.json hockey-last.json"
 while :; do
   H=$(date -u +%H)
   if [ "$H" -ge 7 ] && [ "$H" -lt 14 ]; then
@@ -22,7 +22,9 @@ while :; do
   if [ "$(cat .season-new 2>/dev/null || echo 0)" != "0" ] || [ ! -f hockey-teams.json ] || [ ! -f hockey-goalies.json ] || [ ! -f hockey-special.json ] || [ ! -f hockey-teamlog.json ]; then node hockey-season-build.mjs || echo "season build failed"; fi
   node hockey-box-build.mjs || echo "box build failed"
   if [ "$(cat .season-new 2>/dev/null || echo 0)" != "0" ] || [ ! -f hockey-games.json ]; then node hockey-games-build.mjs || echo "games build failed"; fi
+  node hockey-last-build.mjs || echo "last night build failed" # keep the finished slate before it is overwritten
   node refresh-hockey.mjs || echo "refresh failed"
+  node hockey-last-build.mjs || echo "last night build failed"
   node hockey-linecheck-build.mjs || echo "linecheck build failed"
   node hockey-splits-build.mjs || echo "splits build failed"
   # Daily Faceoff blocks some cloud runners. Two blocked refreshes in a row: end this
