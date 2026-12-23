@@ -1,5 +1,5 @@
 // client/src/lib/hockeyGradesCore.ts
-var seasonShare = (n) => n > 0 ? n / (n + 5) : 0;
+var seasonShare = (n) => n > 0 ? Math.max(n / (n + 5), n <= 10 ? 0 : n >= 20 ? 0.9 : 2 / 3 + ((0.9 - 2 / 3) * (n - 10)) / 10) : 0;
 function blendRates(p) {
   const a = p.w.prev, b = p.w.cur;
   const rate = (w, k) => w && w.gp > 0 ? w[k] / w.gp : null;
@@ -29,7 +29,7 @@ var FORM_WINS = [
   { k: "l7", n: 7, label: "L7" },
   { k: "l14", n: 14, label: "L14" }
 ];
-var seasonShare2 = (n) => n > 0 ? n / (n + 5) : 0;
+var seasonShare2 = (n) => n > 0 ? Math.max(n / (n + 5), n <= 10 ? 0 : n >= 20 ? 0.9 : 2 / 3 + ((0.9 - 2 / 3) * (n - 10)) / 10) : 0;
 var clamp = (x, lo = -1, hi = 1) => Math.max(lo, Math.min(hi, x));
 var roleGroup = (r) => r === "LD" || r === "RD" ? "D" : r ?? "C";
 var ROLE_IDX = { C: 0, L: 1, R: 2, D: 3 };

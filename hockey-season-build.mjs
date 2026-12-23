@@ -142,7 +142,7 @@ for (const t of TEAMS) {
   };
   teamsOut[t].blend = blendWin(teamsOut[t].prev, teamsOut[t].cur);
 }
-// Blend window: last season + this season, this season share = n / (n + 5) (n = games this season).
+// Blend window: last season + this season, this season share = seasonShare(n) (n / (n + 5) early, 90%+ from game 20).
 function blendWin(prev, cur) {
   if (!cur) return prev ? { ...prev, gp: 0, prevGp: prev.gp, share: 0 } : null;
   if (!prev) return { ...cur, share: 1 };

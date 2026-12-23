@@ -53,10 +53,17 @@ export function decayedMean(rowsNewestFirst, f, prior, k, wts = null) {
   rowsNewestFirst.forEach((r, i) => { const w = wts ? wts[i] : decayW(i); num += w * f(r); den += w; });
   return num / den;
 }
-// Season ramp: current-season games get a guaranteed share of the weight = n / (n + K),
-// where n = current-season games played. Last season (plus any prior) fills the rest.
-// K = 5 for teams and skaters: 17% current after 1 GP, 50% at 5, 67% at 10, 80% at 20, 91% at 50.
-export const seasonShare = (n, K) => (n > 0 ? n / (n + K) : 0);
+// Season ramp, only for the beginning of a season: current-season games get a guaranteed share of
+// the weight = n / (n + K) for the first 10 games, climb straight to 90% by game 20, and stay at 90%+.
+// n = current-season games played, so it restarts by itself every new season. Last season (plus any prior) fills the rest.
+// K = 5 for teams and skaters: 17% current after 1 GP, 50% at 5, 67% at 10, 90% from 20, 92% at 60.
+export const SHARE_FULL = 0.9;
+export const seasonShare = (n, K) => {
+  if (!(n > 0)) return 0;
+  const at10 = 10 / (10 + K);
+  const late = n <= 10 ? 0 : n >= 20 ? SHARE_FULL : at10 + ((SHARE_FULL - at10) * (n - 10)) / 10;
+  return Math.max(n / (n + K), late);
+};
 export function seasonWeights(rows, decay, isCur, K, priorK = 0) {
   const w = rows.map((_, i) => decay(i));
   const nC = rows.filter(isCur).length;

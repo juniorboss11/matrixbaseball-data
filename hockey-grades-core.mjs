@@ -1,5 +1,5 @@
 // client/src/lib/hockeyGradesCore.ts
-var seasonShare = (n) => n > 0 ? n / (n + 5) : 0;
+var seasonShare = (n) => n > 0 ? Math.max(n / (n + 5), n <= 10 ? 0 : n >= 20 ? 0.9 : 2 / 3 + ((0.9 - 2 / 3) * (n - 10)) / 10) : 0;
 var roleGroup = (r) => r === "LD" || r === "RD" ? "D" : r ?? "C";
 function rankMap(vals, highFirst = true) {
   const arr = Object.entries(vals).filter(([, v]) => v != null && isFinite(v));
